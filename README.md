@@ -1,4 +1,4 @@
-﻿# PhiEng
+# PhiEng
 
 Deterministic 2D + 3D rigid-body physics with SPH fluids: a Rust core
 with a mirroring C# implementation and a C ABI for P/Invoke.
