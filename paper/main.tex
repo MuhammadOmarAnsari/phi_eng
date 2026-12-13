@@ -1,0 +1,1127 @@
+\documentclass[11pt]{article}
+\usepackage{report-style}
+
+\hypersetup{
+  pdftitle={PhiEng: Deterministic Cross-Language Physics with SPH, Electromagnetics, and Quantum Extensions},
+  pdfauthor={Omar Ansari},
+  pdfsubject={Technical report for PhiEng 0.5.0},
+  pdfkeywords={physics engine, determinism, Rust, C\#, SPH, GJK, EPA, broadphase, sequential impulse}
+}
+
+\begin{document}
+
+\reporttitle
+  {PhiEng: Deterministic Cross-Language Physics\\[0.2em] with SPH, Electromagnetics, and Quantum Extensions}
+  {A technical report on the 0.5.0 release}
+  {Report 2 \textperiodcentered\ Version 0.5.0}
+  {December 2026}
+
+\begin{abstract}
+\noindent
+PhiEng is a deterministic 2D and 3D rigid-body physics engine with
+smoothed-particle hydrodynamics, electromagnetics, thermodynamics, nuclear
+decay, and a quantum simulation layer. The core is a seven-crate Rust
+workspace. A C\# implementation mirrors the algorithms, and a C ABI exposes the
+engine for P/Invoke. The design goal is reproducibility: the same scene and
+step count produce bit-identical trajectories within one language backend,
+while Rust and C\# agree behaviorally. This report describes the architecture,
+the determinism strategy, the collision and broadphase pipelines, the
+sequential-impulse solver, the extended physics layers, the snapshot format,
+and the verification suite. On the 0.5.0 release, 13/13 brutal stress tests
+pass, the snapshot fuzzer covers more than 20,000 mutated files, and the
+1,500-body 2D pile benchmark drops from 2.45 to 0.57 ms/step after the
+broadphase and grid overhaul. The engine is published as seven Rust crates and
+eight NuGet packages. This is a systems report, not a claim of physical
+accuracy beyond the tested scope.
+\end{abstract}
+
+\reportkeywords{physics engine; determinism; Rust; C\#; SPH; GJK/EPA; broadphase; sequential impulse; cross-language parity}
+
+\statusbox{\textbf{Status and scope.} This report describes PhiEng 0.5.0. The
+code is public, and the Rust crates and C\# packages are published. The numbers
+below come from the repository's tests, stress documents, and benchmark
+matrices. Timings are machine-sensitive; the determinism hashes are the
+regression gate. The author designed the architecture, crate boundaries,
+determinism constraints, and test criteria. AI coding tools were used to
+implement the code; the author wrote and verified the stress and parity tests
+and the measurements reported here.}
+
+\section{Introduction}
+
+A physics engine is usually allowed to be ``close enough.'' Run the same scene
+twice and floating-point drift, hash-map iteration order, or the platform math
+library can send the simulation somewhere else. That is acceptable for a game
+where the player only sees the current frame. It is not acceptable for replays,
+rollback, networked lockstep, or a regression test that claims a scene must not
+change. PhiEng treats determinism as a feature of the engine rather than an
+accident of the implementation.
+
+The project also asks a second question: can the same simulation be expressed
+in two languages without turning into two different engines? PhiEng has a Rust
+core, a C\# mirror that follows the same algorithms, and a C ABI for P/Invoke.
+The two managed surfaces are intended to behave the same way, even though they
+do not promise bit-identical floating-point results across languages.
+
+A third question is scope. A rigid-body engine is a useful baseline, but many
+scenes need fluids, forces, heat, or radiation. PhiEng keeps those layers
+optional and off by default, so a scene that does not use them keeps its
+trajectory to the last bit. This is a deliberate compatibility rule: every new
+subsystem must be a no-op until enabled, and every existing pinned hash must
+survive the change.
+
+This report documents the 0.5.0 release: a seven-crate Rust workspace with a
+layered collision, broadphase, and dynamics pipeline; a determinism strategy
+built on IEEE-exact operations, deterministic iteration, versioned snapshots,
+and pinned hashes; a C\# mirror and a C ABI; optional SPH, electromagnetic,
+thermal, nuclear, and quantum layers that are no-ops when disabled; and a
+stress suite that reports physics readings rather than only pass/fail.
+
+Section~2 describes the architecture. Section~3 covers determinism. Sections~4
+to~6 describe collision, broadphase, and dynamics. Sections~7 to~12 cover the
+extended physics layers. Section~13 covers snapshots, Section~14 verification,
+Section~15 performance, Section~16 limitations, and Section~17 reproducibility.
+Section~18 places the work in context.
+
+\section{Design Goals and Architecture}
+
+\subsection{Goals}
+
+PhiEng is built around five constraints:
+\begin{enumerate}[leftmargin=1.4em,itemsep=0.15em]
+\item \emph{Determinism.} A scene and a tick count must produce the same result
+  on the same backend.
+\item \emph{Cross-language usability.} The engine must be usable from Rust,
+  C\#, and C-style callers.
+\item \emph{Allocation discipline.} The hot path avoids per-frame allocation
+  where the design allows it.
+\item \emph{Data orientation.} The simulation uses \texttt{f32} data and
+  tick-based stepping; wall-clock time is not read inside the simulation.
+\item \emph{Testability.} The stress suite prints physics readings, not only a
+  boolean.
+\end{enumerate}
+
+These constraints conflict. A dynamic AABB tree is easier to write with
+hash-map iteration, but hash-map order can vary. A platform \texttt{sinf} is
+faster than a hand-built one, but it can differ by one ULP between the GNU C
+library and the Microsoft CRT. A packed solver view can improve locality, but
+it must not change the order of floating-point operations. The architecture is
+the set of choices that resolve those conflicts in favor of reproducibility.
+
+\subsection{Workspace and surfaces}
+
+The Rust workspace has seven crates. Table~\ref{tab:crates} lists their roles.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{8.9cm}@{}}
+\toprule
+\rowcolor{headbg}\color{white}\textbf{Crate} & \color{white}\textbf{Role}\\
+\midrule
+\texttt{phieng-math} & vectors, quaternions, transforms, AABBs, inertia tensors, complex arithmetic, deterministic trig, seeded RNG\\
+\texttt{phieng-collision} & 2D SAT, 3D SAT, GJK/EPA, analytic queries, contact generation\\
+\texttt{phieng-broadphase} & brute force, spatial hash, dynamic AABB tree, hybrid selection\\
+\texttt{phieng-electromagnetics} & Coulomb and Lorentz forces, fields, potentials, Poisson grid\\
+\texttt{phieng-quantum} & states, operators, gates, grids, time evolution, solvers\\
+\texttt{phieng-dynamics} & bodies, materials, sequential-impulse solver, joints, snapshots, thermal, nuclear, SPH\\
+\texttt{phieng} & umbrella crate, re-exports, C ABI, native dynamic library\\
+\bottomrule
+\end{tabular}
+\caption{The seven Rust crates in the 0.5.0 workspace.}
+\label{tab:crates}
+\end{table}
+
+The C\# side mirrors the same division with eight packages: one for each of the
+six component crates, the facade, and the native bridge. The native package
+carries the compiled engine for Windows, Linux, and macOS, so a managed caller
+does not need a local Rust toolchain.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw=accent, rounded corners=4pt, fill=white, align=center,
+    font=\footnotesize, inner sep=4pt, minimum height=0.8cm},
+  edge/.style={draw=accent!55, line width=0.8pt, -latex},
+  scale=0.92, transform shape
+]
+\node[box] (math) at (0,0) {\texttt{math}};
+\node[box] (coll) at (-5.3,1.8) {\texttt{collision}};
+\node[box] (broad) at (-1.8,1.8) {\texttt{broadphase}};
+\node[box] (em) at (1.8,1.8) {\texttt{electromagnetics}};
+\node[box] (quant) at (5.3,1.8) {\texttt{quantum}};
+\node[box] (dyn) at (0,3.6) {\texttt{dynamics}};
+\node[box] (eng) at (0,5.4) {\texttt{phieng}};
+\node[box] (cs) at (4.9,5.4) {C\# mirror};
+\node[box] (abi) at (4.9,4.3) {C ABI};
+
+\draw[edge] (math) -- (coll);
+\draw[edge] (math) -- (broad);
+\draw[edge] (math) -- (em);
+\draw[edge] (math) -- (quant);
+\draw[edge] (coll) -- (dyn);
+\draw[edge] (broad) -- (dyn);
+\draw[edge] (em) -- (dyn);
+\draw[edge] (quant) -- (dyn);
+\draw[edge] (dyn) -- (eng);
+\draw[edge] (eng) -- (cs);
+\draw[edge] (eng) -- (abi);
+\end{tikzpicture}
+\caption{Crate layering and the two external surfaces. Arrows point from
+dependencies to dependents. The C\# mirror follows the same division; the C ABI
+is the native bridge used by the managed \texttt{PhiEng.Native} package.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection{Build profiles}
+
+The default build, including the shipped Windows DLL, targets portable baseline
+x86-64. An opt-in native profile compiles with \texttt{-C target-cpu=native}
+and may use AVX2, AVX-512, and FMA, but it is never redistributed as the
+portable artifact. Trajectory hashes are recorded per profile: SIMD code
+generation can reorder reductions at the ULP level, so cross-profile bit parity
+is not promised, while determinism within one profile remains bit-exact.
+
+\subsection{Language surfaces}
+
+The three surfaces are deliberately small. The Rust surface is the primary
+API. The C\# surface mirrors it, with the same solver iteration counts,
+tolerances, and policy decisions. The C ABI exposes world creation, body
+creation, stepping, transforms, impulses, forces, snapshots, ray casts, scene
+queries, collision filters, thermal and nuclear configuration, and the quantum
+field.
+
+A minimal 2D scene in Rust is:
+
+\begin{verbatim}
+use phieng::{World2, Shape2};
+
+let mut world = World2::new();
+world.gravity = phieng::math::Vec2::new(0.0, -9.81);
+world.add_static_body(phieng::math::Vec2::new(0.0, -1.0),
+    Shape2::Box { half_extents: phieng::math::Vec2::new(10.0, 0.5) }).unwrap();
+world.add_dynamic_body(phieng::math::Vec2::new(0.0, 5.0),
+    Shape2::Box { half_extents: phieng::math::Vec2::new(0.5, 0.5) }, 1.0);
+for _ in 0..300 { world.step(1.0 / 60.0); }
+\end{verbatim}
+
+The C\# mirror uses \texttt{World2}, \texttt{Vector2}, and \texttt{BoxShape2}
+with the same step call. The native bridge is a flat C surface for hosts that
+do not want a Rust or .NET dependency. The bridge accepts bulk body insertion
+and bulk transform reads, uses status codes rather than exceptions, and marks
+trivial calls with \texttt{SuppressGCTransition} on the managed side so polling
+costs one transition per frame rather than one per body.
+
+\subsection{The determinism contract}
+
+The contract is deliberately narrow. Within one language backend, one scene,
+one tick count, and one build profile, trajectories are bit-exact. Across Rust
+and C\#, the promise is behavior parity---the same contacts, solver decisions,
+and policy outcomes---not bit parity, because the float libraries differ.
+Canonical scenes pin trajectory hashes, and a change that moves one fails the
+test. Snapshots round-trip to the same state in \texttt{Exact} mode. The
+rigid-body paths are platform-independent; wall-clock timings are not gated and
+are machine-sensitive.
+
+\section{Determinism}
+
+\subsection{Sources of drift}
+
+There are three practical sources of nondeterminism in a physics engine:
+floating-point differences from the platform math library, iteration order
+that depends on hash-map insertion history, and state that is not part of the
+snapshot, so a resumed run diverges. PhiEng addresses each one directly.
+
+\subsection{Platform-independent math}
+
+The rigid-body core does not call the platform's \texttt{sin}, \texttt{cos}, or
+\texttt{atan2}. Those functions are built from IEEE-exact operations in
+\texttt{phieng-math}. The rotation integration therefore returns bit-identical
+results on every OS and CPU that implements IEEE 754 single precision with the
+same rounding mode.
+
+The motivation is concrete. The C library functions \texttt{sinf},
+\texttt{cosf}, and \texttt{atan2f} can disagree between glibc and the Microsoft
+CRT in the last ULP. One ULP is enough to send a 240-step trajectory in a
+different direction. The canonical 2D scene used to hash differently on Linux
+and Windows for exactly this reason. With the deterministic helpers, the
+pinned hashes are the same constants on every platform, and the rotation
+integration is bit-identical across Rust and C\# as well.
+
+The guarantee stops at the rigid-body core. The fluid and ambient subsystems
+still use the platform math library for particle placement, so their
+trajectories remain platform-dependent. This is documented rather than hidden.
+It is also why the platform-independent claim is attached to the rigid-body
+paths, not to every subsystem.
+
+\subsection{Deterministic iteration}
+
+The broadphase used to iterate a hash set whose order could change with
+insertion history. A pair could be generated in a different order, the contact
+stream could be assembled differently, and the float summation order could
+change. The fix is a pair-ownership rule: each candidate pair is assigned to
+the lowest grid cell that both bodies occupy. Both bodies occupy that cell by
+construction, so the pair is generated exactly once, and the pair sequence is
+independent of the order in which cells are visited. The pair set is sorted and
+deduplicated before narrowphase.
+
+Static-pair pruning is a second deterministic filter. Two static bodies never
+generate a constraint, so a cell that contains only static bodies can be
+dropped whole. In the static-heavy scene, 5,376 static--static candidates were
+walked and then discarded before the change; after it, none are walked. The
+pair set that reaches narrowphase is unchanged, which is why every pinned hash
+survives.
+
+\subsection{Snapshot determinism}
+
+A snapshot must restore enough state that a resumed run follows the same
+trajectory as an uninterrupted run. That includes warm-start caches, joint
+impulses, latched joint angles, fluid particles, and the simulation clock.
+\texttt{Exact} mode restores all of it. \texttt{Fresh} mode restores structure
+and configuration but starts with cold solver state.
+
+The loader never trusts derived values from the file. Mass is recomputed
+through the validated constructors. Hostile inputs are rejected, not panicked
+on. A malformed file returns an error, and the fuzz suite checks that the
+loader either restores a valid world or refuses the file.
+
+\subsection{Hash gates}
+
+The repository pins hashes for canonical 2D and 3D scenes, a parallel/serial
+comparison, and a mid-chaos snapshot resume. The benchmark job asserts the
+pinned hashes rather than only printing them. The cheap canonical scenes live
+in \texttt{crates/engine/tests/determinism\_hash.rs}, which runs in the normal
+test suite on every platform.
+
+The hashes are not a performance metric. They are the regression gate. A change
+that moves a hash is either a physics change that must be explained or a bug
+that must be fixed. The broadphase overhaul, the static-cell skip, the
+persistent grid, the solver packing, and the buffer pools all left every pinned
+hash bit-identical. The changes that did move a hash moved it on purpose: the
+rotation integration was made platform-independent, and the circle--polygon
+SAT gained a missing corner-axis test that removed phantom contacts.
+
+\section{Collision Detection}
+
+\subsection{Dispatch policy}
+
+The narrowphase is dispatched by shape pair. The policy is to use an exact or
+analytic path where one exists, and to reserve the iterative path for general
+convex support functions.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.3cm}>{\raggedright\arraybackslash}p{4.3cm}>{\raggedright\arraybackslash}p{5.4cm}@{}}
+\toprule
+\rowcolor{headbg}\color{white}\textbf{Pair} & \color{white}\textbf{Path} & \color{white}\textbf{Reason}\\
+\midrule
+Box--box (3D) & 3D SAT (6 face + 9 edge axes) & Exact face normals; GJK/EPA normals can wobble by about one degree on face contact and feed a torque jitter loop.\\
+Sphere--sphere, sphere--box & Analytic closest point & Exact, no iteration.\\
+Capsule or hull vs.\ anything & GJK + EPA & General convex support-function path.\\
+Convex mesh vs.\ anything & GJK + EPA over mesh vertices & Same path as hulls; one midpoint contact per pair.\\
+\bottomrule
+\end{tabular}
+\caption{Narrowphase dispatch in 3D \cite{ericsson,gjk,epa}.}
+\label{tab:narrowphase}
+\end{table}
+
+\subsection{2D SAT and the corner-axis fix}
+
+The 2D path uses the separating-axis test for polygons and boxes, with
+circle--circle and circle--polygon special cases. The circle--polygon test
+projects onto the polygon face normals and the axis from the circle center to
+the closest vertex; the vertex axis is necessary because face-normal
+projections can all overlap while a circle is separated at a corner. The
+missing corner-axis test used to report phantom contacts for circles grazing
+polygon corners. The fix moved the 2D hashes on purpose; scenes without corner
+grazing, such as the island stacks and the 3D pile, were unchanged.
+
+\subsection{3D SAT for box--box}
+
+For two oriented boxes, the SAT test visits 15 axes: three face normals from
+each box and the nine cross products of their edge directions. For each axis
+$\mathbf{n}$, the projection radius of a box with half-extents
+$(h_x,h_y,h_z)$ and rotation matrix $R$ is
+\[
+r = h_x |\mathbf{n}\cdot R_x| + h_y |\mathbf{n}\cdot R_y| + h_z |\mathbf{n}\cdot R_z|.
+\]
+Two boxes are separated if, for some axis,
+\[
+|\mathbf{n}\cdot(\mathbf{c}_B-\mathbf{c}_A)| > r_A + r_B.
+\]
+The axis with the smallest overlap is the candidate contact normal. Degenerate
+cross products are skipped, and face-normal cases are preferred when the
+overlap is close: a face normal is stable for a resting box, while an
+edge--edge normal can flip between frames and inject torque jitter. The
+box--box path does not use EPA. SAT is exact for boxes, and replacing it with
+an iterative path would trade a closed-form result for a known normal wobble on
+face contact.
+
+\subsection{Analytic sphere paths}
+
+Sphere--sphere and sphere--box use analytic closest-point tests. The
+sphere--sphere normal is the center difference and the depth is the sum of
+radii minus the center distance. The sphere--box test clamps the sphere center
+to the box in the box's local frame; a center inside the box takes the
+least-penetration face normal.
+
+\subsection{GJK and EPA}
+
+GJK computes the distance between two convex sets through the Minkowski
+difference, with support function
+\[
+s_{A-B}(\mathbf{d}) = \operatorname{supp}_A(\mathbf{d}) - \operatorname{supp}_B(-\mathbf{d}).
+\]
+It maintains a simplex of one to four support points and reduces it to the
+Voronoi region containing the origin, using Ericson's region-based reductions
+\cite{ericsson}. On separation it returns the closest distance and points; it
+does not report the first simplex vertex as a fallback. If the iteration budget
+is exhausted, a containment check decides whether to report a contact or fail
+closed.
+
+EPA computes penetration depth from a convex polytope containing the origin,
+expanding it until the closest face is within tolerance. PhiEng only starts EPA
+from a \emph{strictly} containing tetrahedron: the origin and every opposite
+vertex must be bounded off every face plane by at least \texttt{1e-4}. If no
+strict tetrahedron exists---a grazing touch or a needle overlap whose Minkowski
+inradius is below the threshold---EPA returns no contact for that frame instead
+of guessing a depth. A deterministic 14-direction support search tries to build
+a strict tetrahedron first.
+
+The trade is deliberate: a missed grazing contact is preferable to a fabricated
+depth that can inject energy through Baumgarte stabilization. A capsule or hull
+pair in a needle configuration may sink a few millimeters for one frame at
+60 Hz and is pushed back out over the following frames. Box--box and sphere
+pairs never take this path.
+
+\subsection{Contact generation}
+
+The narrowphase emits a contact manifold per pair and stores it in a per-pair
+cache keyed by body ids. The ids are remapped through body removal so survivors
+keep their warm-start impulses. The cache is iterated deterministically, and
+the pair sequence is sorted and deduplicated; this is part of the determinism
+contract, not an implementation detail.
+
+\subsection{The mesh limitation}
+
+The known limitation is mesh-vs-mesh stacking. The GJK catch-all emits one
+support-midpoint contact per pair, so a stack of convex-mesh boxes can sink
+through itself and end as a floor pile. In the 3D mesh-stack test, all six
+levels sink to $y\lesssim-0.02$; none passes through the floor. Mesh-vs-analytic
+contacts against the floor and walls remain stable, and the mesh tumbler stays
+contained.
+
+A full mesh contact manifold is future work. The current behavior is reported
+honestly in the stress readings rather than hidden behind a pass/fail bit.
+
+\subsection{Collision tiers and filtering}
+
+A \texttt{CollisionTier} ceiling lets a caller cap each shape pair at the
+cheapest separating test: AABB only, sphere--AABB, sphere--sphere, SAT
+box--box, or full GJK/EPA. Pairs above the ceiling are skipped, never guessed.
+The tier maps from \texttt{SolverQuality} and is off by default (full
+fidelity).
+
+Every body also carries a collision layer and a mask. Two bodies may collide
+only when each accepts the other's layer, so one side is enough to veto a pair.
+The default filter (layer 1, mask all) accepts everything, so a scene that
+never configures one behaves exactly as before. Both features persist in
+snapshots and cross the C ABI.
+
+\section{Broadphase}
+
+\subsection{Modes}
+
+The broadphase has four modes: brute force, spatial hash, dynamic AABB tree,
+and a hybrid selector that chooses from the live body count. The modes are
+behavior-identical: they produce the same canonical sorted and deduplicated
+pair sequence. Hybrid selects brute force below 50 bodies, the grid from 50 to
+5,000, and the tree above 5,000; the default remains the grid. The explicit
+brute-force backend is $O(n^2)$ and exists for small scenes and testing, not as
+a silent degradation.
+
+\subsection{The ownership rule}
+
+A body sits in every grid cell its AABB spans. A pair of neighbors that share
+two or four cells used to be found in each of them---the same pair, several
+times over, before the sort and dedupe. The grid now gives every pair one
+\emph{owner} cell: the lowest cell both bodies span, which both therefore
+occupy. No pair is lost, each is generated exactly once, and the pair sequence
+becomes independent of cell visitation order. The measured effect was a
+$-18\%$ to $-20\%$ reduction in the broadphase pair phase and $-3\%$ to
+$-7\%$ in the whole 2D pile step, with every pinned hash bit-identical.
+
+\subsection{Static-cell skip and persistent grid}
+
+Two statics never touch, so every candidate pair in a cell that holds nothing
+but static bodies was walked and then dropped one by one. In a level full of
+static geometry that walk is nearly all of the pair phase. The grid now drops
+such a cell whole. The static scene's pair phase fell by $88\%$: 5,376
+static--static candidates became none walked, and the whole static step fell
+from 0.062 to 0.033 ms.
+
+The grid used to wipe every cell and re-insert every body, every step---2,400
+hash lookups for the static-heavy scene's 400 boxes alone. It now keeps its
+cells: a body whose cell range is unchanged keeps its place, and only the
+bodies that moved are re-inserted. The cell range is a tuple of integers, so
+the comparison involves no float rounding. The rebuild fell from 0.0063 to
+0.0029 ms per step, and the static step fell from 0.042 to 0.030 ms.
+
+\subsection{Results}
+
+Table~\ref{tab:broadphase} reports selected medians from the baseline
+matrices. The before and after columns are the same scene and the same build
+profile; only the broadphase path changed. The rows come from separate A/B
+experiments, so the ``before'' column is the immediately preceding build, not
+one common baseline.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{5.3cm}rrr@{}}
+\toprule
+\rowcolor{headbg}\color{white}\textbf{Scene} & \color{white}\textbf{Before} & \color{white}\textbf{After} & \color{white}\textbf{Change}\\
+\midrule
+2D pile, 1,500 bodies, 1 iteration & 2.45 ms/step & 0.57 ms/step & $-77\%$\\
+2D pile, 1,500 bodies, 8 iterations & 6.18 ms/step & 0.82 ms/step & $-87\%$\\
+2D pile, settled census & 3.92 ms/step & 1.30 ms/step & $-67\%$\\
+3D pile, 400 bodies, 8 iterations & 0.302 ms/step & 0.153 ms/step & $-49\%$\\
+Static scene step (static skip) & 0.062 ms/step & 0.033 ms/step & $-46\%$\\
+Static scene pair phase & 5,376 candidates & 0 walked & $-88\%$\\
+Static scene rebuild (persistent grid) & 0.0063 ms & 0.0029 ms & $-53\%$\\
+\bottomrule
+\end{tabular}
+\caption{Selected broadphase and grid results. Timings are medians over five
+300-step windows on the benchmark machine and are not portable across
+hardware. Rows are separate A/B experiments.}
+\label{tab:broadphase}
+\end{table}
+
+The per-phase split for the 2D pile after the overhaul is solver $40\%$,
+narrowphase $20\%$, pair generation $14\%$, and grid rebuild $10\%$; the
+remaining $16\%$ is unattributed in the published split. The solver is now the
+largest single cost, so further pair-phase work has a limited ceiling.
+
+\subsection{Parallel islands}
+
+The parallel island solver is off by default, and the serial and parallel
+paths are required to produce bit-identical results. At 41 bodies in eight
+stacks, parallel costs more than it saves: 0.0473 ms/step serial versus 0.0951
+parallel in Rust, and 0.0693 versus 0.1247 in C\#. Thread and barrier overhead
+dominates at that size, so parallel stepping must be judged on larger
+per-island workloads.
+
+\section{Dynamics}
+
+\subsection{Bodies and integration}
+
+A rigid body carries mass, inverse mass, an inertia tensor, a transform, linear
+and angular velocity, material coefficients, and optional thermal and nuclear
+state. The world stores bodies in a flat array. Body ids are indices, and the
+\texttt{id == index} invariant is maintained by the swap-remove bookkeeping in
+\texttt{remove\_body}. Contact-cache keys are remapped through removal so
+survivors keep their warm-start impulses.
+
+The step is tick-based. The caller supplies $\Delta t$; the simulation never
+reads the wall clock. Gravity and ambient forces are applied as a pre-solve
+velocity kick at the same pipeline slot, with the same Verlet half-kick
+contract. Contacts are solved, joints are solved after contacts, and positions
+are integrated. Thermal and nuclear phases run after integration when enabled.
+SPH fluids step as phase 1b of the world step.
+
+\subsection{Sequential impulse}
+
+The solver is a sequential-impulse solver in the tradition of Catto
+\cite{catto}. For a contact with normal $\mathbf{n}$, the relative velocity at
+the contact point is
+\[
+v_{\mathrm{rel}} = (\mathbf{v}_B + \boldsymbol{\omega}_B\times\mathbf{r}_B)
+  - (\mathbf{v}_A + \boldsymbol{\omega}_A\times\mathbf{r}_A).
+\]
+The effective mass along the normal is
+\[
+m_{\mathrm{eff}} =
+\left(
+  \frac{1}{m_A}+\frac{1}{m_B}
+  + \mathbf{n}\cdot\left(I_A^{-1}(\mathbf{r}_A\times\mathbf{n})\times\mathbf{r}_A\right)
+  + \mathbf{n}\cdot\left(I_B^{-1}(\mathbf{r}_B\times\mathbf{n})\times\mathbf{r}_B\right)
+\right)^{-1}.
+\]
+The normal impulse is
+\[
+j_n = -m_{\mathrm{eff}}\left((1+e)\,\mathbf{n}\cdot v_{\mathrm{rel}}
+  + b\right),
+\]
+clamped so the accumulated impulse stays non-negative. The friction impulse is
+solved in the tangent plane and clamped to the Coulomb cone
+$|j_t|\le \mu j_n$. Warm starting applies the previous frame's accumulated
+impulses before the iteration loop.
+
+The solver uses slop $0.005$ and Baumgarte factor $0.2$. The bias velocity is
+\[
+b = \frac{\beta}{\Delta t}\max(0, d - \text{slop}),
+\]
+where $d$ is the penetration depth. The bias is capped at 2.0 m/s. The cap was
+introduced after the deep-overlap stress test produced a violent ejection: a
+90\% overlap separated gently to \texttt{final\_x = 7.960} with the cap, while
+the pre-cap path reached \texttt{final\_x = 42.217}. Contacts shallower than
+about 17 cm at 60 Hz are bit-identical with or without the cap.
+
+The solver exits early when the maximum applied impulse is below
+\texttt{1e-6}. Resting contacts typically converge in one iteration. The early
+exit is trajectory-neutral: identical final-state hashes were recorded with it
+on and off. Quality tiers run from \texttt{Ultra} (8 iterations) to
+\texttt{Minimal} (1 iteration). \texttt{Low} and \texttt{Minimal} skip the
+friction pass, roughly halving the solve cost, and friction and restitution
+have explicit enable switches.
+
+\subsection{Joints}
+
+Joints cover distance rods, revolute hinges with optional angle limits,
+prismatic sliders with optional travel limits and a latched rotation, and fixed
+welds. All are rigid, bilateral, warm-started, and solved after contacts with
+the same iteration budget. Joint creation rejects ambiguous input: non-zero
+compliance is rejected rather than faked, and \texttt{min > max} bounds select
+the free or limitless mode explicitly. Joint motors are velocity motors with
+torque or force budgets, warm-started and budget-clamped; they persist through
+schema v16.
+
+\subsection{Sleeping and validation}
+
+Sleeping is full but support-gated. A body flagged asleep is frozen: it is
+skipped in gravity, ambient, fluid force application, integration, and the
+contact solver, where it is treated as infinite mass. Wakes happen on new
+contact (with a transitive cascade over contact and joint partners), on lost
+support, on direct impulse or force, and on joint-partner motion. A body falls
+asleep only when it is slow \emph{and} supported by a current contact, so a
+ballistic apex or a drifter never sleeps and no wake/sleep history is needed.
+
+Every step guards against NaN and infinite state and clamps runaway
+penetration, coordinates, and velocities. \texttt{ValidationConfig} offers
+\texttt{Default}, \texttt{Strict}, and \texttt{Permissive} modes, and each step
+can produce a \texttt{ValidationReport}. The layer is zero-cost when the world
+has no issues to correct, and joint-less worlds step exactly as before.
+Creation validates rather than sanitizes: zero-size shapes, degenerate
+polygons or hulls, zero-length capsules, zero-density dynamics, and non-finite
+input are rejected. Friction and restitution clamp to their agreed ranges. The
+operating range is roughly $\pm100$ units in \texttt{f32}, with an EPA seed
+margin of \texttt{1e-4} absolute.
+
+\subsection{Mass ratios and stress evidence}
+
+A 10,000:1 mass ratio is exercised for 20,000 steps. The light body rests at
+$y=0.994$, and the result is bit-identical before and after the bias cap. A
+six-link distance chain holds its rest length to 6.3 mm after 1,200 swinging
+steps. These are stress results, not a general stability proof. They show that
+the solver's warm starting, effective-mass snapshotting, and bias cap behave
+under conditions that break naive sequential-impulse implementations.
+
+\section{Gravity and Ambient Fields}
+
+\subsection{Gravity modes}
+
+The engine supports four gravity modes in 2D and 3D: a uniform field (the
+default, bit-identical when untouched); a central attractor with parameter
+$\mu$, evaluated in $O(n)$; full pairwise Newtonian gravity with softening,
+evaluated in $O(n^2)$ with symmetric equal-and-opposite forces; and a
+deterministic Barnes--Hut approximation with opening angle $\theta$, evaluated
+in $O(n\log n)$. The Barnes--Hut criterion treats a cell of size $s$ at
+distance $d$ as one mass when $s/d<\theta$. The crossover is about 700 bodies
+at $\theta=0.5$, and exact pairwise gravity remains the default. The tree build
+and traversal order are fixed, so same-mode runs are bit-identical; exact and
+Barnes--Hut trajectories differ by design and are never compared. Per-body
+\texttt{gravity\_scale} allows full coupling (1.0), immunity (0.0), or
+repulsion (negative), so a massless probe needs no special exemption.
+
+\subsection{Verlet integration}
+
+An optional velocity-Verlet kick--drift--kick integrator wraps the unchanged
+contact solver, with linear damping riding the kicks as symmetric drag. The
+orbital suite compares Euler and Verlet on seven scenarios. Verlet dominates on
+every long-orbit benchmark: figure-8 energy drift is $6.3\times10^{-6}$ versus
+$2.4\times10^{-4}$ for Euler, and the Hohmann hold error is $0.0001$ versus
+$0.0010$. The Hohmann arrival radius is 20.000 against an analytic 20.00, and
+the Molniya orbit closes to within 0.027 after one period.
+
+\subsection{Ambient fields}
+
+Three independently toggled fields apply a pre-solve velocity kick: a spring or
+simple-harmonic field, $\mathbf{F}=-k(\mathbf{x}-\mathbf{x}_0)-c\mathbf{v}$,
+with an optional rest-length leash; air resistance combining linear Stokes drag
+and quadratic drag,
+$\frac{1}{2}\rho C_d A|\mathbf{v}_{\mathrm{rel}}|\mathbf{v}_{\mathrm{rel}}$,
+against an ambient wind plus an angular-drag torque; and a deterministic seeded
+value-noise fBm turbulence field, optionally divergence-free via curl noise and
+bounded to the configured amplitude.
+
+The spring gives the textbook damped oscillator with $\omega=\sqrt{k/m}$ and
+$\zeta=c/(2\sqrt{km})$. The SHM suite checks the underdamped, critical, and
+overdamped regimes against the closed form, the energy-decay envelope, period
+scaling with mass, the gravity equilibrium shift $mg/k$, the driven resonance
+peak, critical settling, and stiffness scaling. The 2D and 3D springs produce
+bit-identical trajectories. Turbulence is seeded, so the same seed gives the
+same field per backend; Rust--C\# bit equality is not claimed because the noise
+uses different float operations, so parity binds to statistical and energy
+bounds. Ambient configuration, the clock, and per-body scales cross the C ABI,
+and a default configuration is a no-op.
+
+\section{Thermodynamics and Radiation}
+
+\subsection{Thermal model}
+
+Each body carries a temperature in kelvin (default 293.15 K) and a material
+with specific heat, thermal conductivity, and emissivity. When enabled, a
+thermal phase after integration combines
+\begin{align}
+\dot{Q}_{\mathrm{cond}} &= k A \frac{T_2-T_1}{L}, \\
+\dot{Q}_{\mathrm{rad}} &= \epsilon\sigma A\left(T^4-T_{\mathrm{env}}^4\right), \\
+\dot{Q}_{\mathrm{conv}} &= h A\left(T-T_{\mathrm{env}}\right).
+\end{align}
+Contact-driven conduction uses the contact area and material properties;
+radiation includes ambient and body-to-body exchange with a distance-bounded
+cutoff; convection is Newtonian cooling; static bodies are fixed-temperature
+reservoirs; and the configuration clamps temperatures. The nine-test thermal
+suite checks conduction and convection against closed forms, radiative
+antisymmetry, the sky/ground split, thermal shock, expansion, and clamp
+boundedness. The thermal, nuclear, fuzz, and tier suites were also run on
+Windows x64 and Linux x64: every physics reading was byte-identical, and only
+wall-clock timings differed.
+
+\subsection{Radiation refinements and expansion}
+
+Three opt-in options extend radiation, all defaulting to the historical
+behavior: a symmetric view-factor model whose exchange rate does not depend on
+loop order; a sky/ground split where each body's up-facing area fraction
+divides exchange between a cold sky and a warm ground; and a partially
+transparent occluder whose transmittance attenuates exchange instead of
+blocking it. The occlusion test was also fixed: it used to exempt blockers near
+an endpoint, which let radiation leak through the gap. The corrected test is
+part of schema v11.
+
+Thermal expansion scales a shape by $1+\alpha(T-T_{\mathrm{ref}})$, applied
+relative to the authored shape so the factor never compounds. The factor is
+stored per body in schema v10, and the no-compounding guarantee is checked by
+the thermal suite.
+
+\section{Nuclear Model}
+
+The nuclear layer is a game-scale radioactive-decay, activation, and fission
+model, not a transport solve. A body carries a nuclide from a
+configuration-supplied table (half-life, decay energy, ionizing fraction,
+daughter, absorption and fission cross-sections, neutron yield, fissile flag)
+and a nuclear state (activity, remaining fuel, free and delayed neutrons, and
+accumulated dose). Decay follows
+\[
+N(t)=N_0\,2^{-t/t_{1/2}},\qquad A=\lambda N,
+\]
+using the deterministic exponential, so the half-life drifts by the same amount
+on every platform and Rust and C\# agree bit-for-bit on the decay path.
+
+Fission consumes fuel, releases the configured energy, and produces neutrons; a
+fraction are delayed, so a chain reaction goes prompt-critical rather than
+immediately divergent. Free neutrons are shared with nearby bodies as a
+diffusion approximation, and the ionizing share is deposited as dose. The
+nuclear phase runs before the thermal phase: released energy becomes heat, the
+thermal phase turns it into temperature, and radiation carries it outward. The
+seven-test suite covers the half-life law, energy split, fission scaling,
+runaway boundedness, capture chain, and dose clamping. The layer is off by
+default, persists in schema v12, and crosses the C ABI.
+
+\section{SPH Fluids}
+
+\subsection{Model}
+
+The fluid layer uses smoothed-particle hydrodynamics with weakly compressible
+particles. The density estimate is
+\[
+\rho_i=\sum_j m_j W(\mathbf{x}_i-\mathbf{x}_j,h),
+\]
+with the poly6 kernel for density and the spiky kernel for pressure gradients.
+The pressure force is
+\[
+\mathbf{F}_i^{\mathrm{pressure}}
+=-\sum_j m_j\frac{p_i+p_j}{2\rho_j}\nabla W(\mathbf{x}_i-\mathbf{x}_j,h),
+\]
+and XSPH viscosity damps relative motion. The implementation supports a
+\texttt{gamma = 1} linear equation of state and a Tait/WCSPH equation of state
+for \texttt{gamma > 1}:
+\[
+p=B\left(\left(\frac{\rho}{\rho_0}\right)^\gamma-1\right),
+\]
+with the classic water value $\gamma=7.0$. CFL substepping keeps stiff Tait
+configurations within a bounded step budget.
+
+\subsection{Coupling and features}
+
+Fluid particles step as phase 1b of each world step. Two-way rigid coupling
+uses boundary impulses, pressure-sampled buoyancy, and Morison-style drag. The
+fluid state is part of the snapshot schema, and it crosses the C ABI.
+
+Optional features, all default off, include Monaghan artificial viscosity;
+Akinci-style surface tension to hold droplets together; adaptive resolution
+with per-particle mass and mass-conserving split/merge; boundary particles that
+sample static bodies into ghost particles and exert SPH pressure, reducing
+tunneling; wall no-slip friction, which produces a curved Poiseuille-like
+profile; and two-phase fluids with per-phase rest density and mass, so a
+heavier phase sinks.
+
+\subsection{Validation}
+
+The SHM/SPH benchmark suite has 20 tests. The hydrostatic column checks
+$p\approx\rho g h$ to order of magnitude with a monotone depth profile; the
+Tait variant tightens the comparison to a factor of 0.5--2.0. The dam-break
+surge advances and stays contained, the obstacle case rides over the bump, the
+droplet holds a bounded radius, the free blob conserves energy in a bounded
+band, the sloshing tank damps monotonically, the Poiseuille channel is fastest
+at the center, and the heavy phase sinks in the two-phase test.
+
+The documented gaps are no-slip walls, the Martin--Moyce $\sqrt{t}$ law, and a
+penalty-floor hydrostatic overshoot of about $2.3\times$ at the bottom decile in
+2D. These are boundary-model artifacts, not solver bugs, and they are pinned in
+the limitations document. The 3D column dominates the debug suite at about 21
+of 32 seconds; release is roughly ten times faster.
+
+\section{Electromagnetics}
+
+The electromagnetics crate provides Coulomb and Lorentz forces,
+\[
+\mathbf{F}_{\mathrm{C}}=\frac{1}{4\pi\epsilon_0}\frac{q_1q_2}{r^2}\hat{\mathbf{r}},
+\qquad
+\mathbf{F}_{\mathrm{L}}=q\left(\mathbf{E}+\mathbf{v}\times\mathbf{B}\right),
+\]
+field and potential queries, and an electrostatic Poisson grid. The grid solves
+\[
+\nabla^2\phi=-\frac{\rho}{\epsilon_0}
+\]
+on a regular lattice with the engine's deterministic arithmetic. The Poisson
+test checks that charge deposition conserves total charge and that a positive
+charge produces a positive potential.
+
+The module is a simulation layer for scenes where charged bodies exert forces
+and a coarse potential field is enough, not a replacement for a
+finite-element package. The tests pin behavior and conservation, not
+industrial-grade accuracy.
+
+\section{Quantum Layer}
+
+\subsection{States, operators, and eigensolver}
+
+The \texttt{phieng-quantum} crate provides a \texttt{QuantumState} (complex
+amplitudes with Born probabilities, expectation values, overlap, and fidelity),
+a \texttt{ComplexMatrix}, a matrix-free \texttt{QuantumOperator} trait, and a
+Hermitian eigensolver. The eigensolver is the cyclic Jacobi method:
+unconditionally stable and exactly reproducible. The managed mirror performs
+the same operations in the same order, so the two engines return the same
+eigenvalues to the last bit. Complex arithmetic lives in \texttt{phieng-math}
+as \texttt{Complex32}; its transcendentals use only the deterministic helpers.
+A \texttt{DeterministicRng} (xoshiro256++, seeded with splitmix64) gives the
+same measurement draw on every platform.
+
+\subsection{Time evolution and stationary states}
+
+The wavefunction evolves by
+$i\hbar\,\partial_t\psi=H\psi$. Crank--Nicolson solves
+\[
+\left(I+\frac{i\Delta t}{2\hbar}H\right)\psi^{n+1}
+=\left(I-\frac{i\Delta t}{2\hbar}H\right)\psi^n
+\]
+with one complex tridiagonal solve per step; it is second order,
+unconditionally stable, and norm-conserving to rounding. The split-operator
+method applies the potential and kinetic factors separately, with one
+deterministic radix-2 Fourier transform per step for the periodic case. A
+\texttt{QuantumField} attaches to \texttt{World2} and \texttt{World3}, is off
+by default, and is carried in schema v15.
+
+A \texttt{Hamiltonian1D} combines the three-point kinetic stencil with a
+harmonic trap, square well, step, double well, soft Coulomb, or custom
+potential, under Dirichlet or periodic boundaries. Sturm bisection returns the
+spectrum and inverse iteration the ground state. The Hamiltonian is
+matrix-free: a thousand-point stencil costs three operations per point and
+never materializes a matrix.
+
+\subsection{Gates, circuits, and entanglement}
+
+The gate layer includes H, X, Y, Z, S, T, RX, RY, RZ, U3, CNOT, CZ, SWAP,
+Toffoli, and Fredkin, the Bloch sphere, and a circuit with a seeded measurement
+stream. Qubit 0 is the least significant bit of the basis index. The circuit
+library includes Deutsch--Jozsa, Bernstein--Vazirani, Grover, the quantum
+Fourier transform, teleportation, and superdense coding. Density matrices, the
+partial trace, purity, von Neumann entropy, noisy channels, and the Lindblad
+equation
+\[
+\dot{\rho}=-\frac{i}{\hbar}[H,\rho]
++\sum_k\left(L_k\rho L_k^\dagger
+-\frac{1}{2}\{L_k^\dagger L_k,\rho\}\right)
+\]
+are available as well. The Bell-state and CHSH tests are pinned at 1,696 wins
+in 2,000 rounds, past the classical $3/4$ bound. That is a simulator
+correctness check, not a claim of quantum advantage.
+
+\subsection{Three dimensions, many bodies, and game-facing use}
+
+The 3D layer adds an x-fastest grid, a separable Hamiltonian with degenerate
+spectra, a tensor-product ground state, and an Aharonov--Bohm ring. The
+many-body layer adds tight-binding bands, SSH edge modes, transfer-matrix
+tunneling, a Hubbard dimer, an entanglement spectrum, parameter-shift VQE, and
+a Berry phase. Born-rule sampling, the Bohmian velocity, and a Madelung fluid
+complete the game-facing layer. This is a simulator, not a hardware backend;
+its parity tests compare the Rust and C\# implementations, not physical
+hardware.
+
+\section{Snapshots and Serialization}
+
+The current writer emits schema v17, and loaders accept v3 through v17; an
+older unknown version is rejected rather than misparsed. The schema grew
+conditionally, so default worlds still write byte-identical older files. From
+v2 to v17 it added convex meshes, fluid state, gravity and ambient blocks, CCD,
+thermal and nuclear state, collision filtering, sensors, the quantum field, and
+joint motors, each behind a conditional block. \texttt{Exact} mode restores
+warm-start caches, joint impulses, latched angles, and fluid particles for
+bit-identical continuation; \texttt{Fresh} mode restores structure and
+configuration with cold solver state. Mass is recomputed through the validated
+constructors, never trusted from the file, and hostile inputs are rejected
+rather than panicked.
+
+The six-test fuzz suite mutates more than 20,000 files; the loader must either
+refuse the file or reproduce the same world. A mid-chaos 3D resume from both
+JSON and binary matches the direct continuation bit-exactly (hash
+\texttt{0x33ef9bb330a33282}); the binary file is about 6.9 times smaller
+(2,890 versus 19,821 bytes).
+
+\section{Verification}
+
+\subsection{Test inventory}
+
+Rust has unit tests per crate for SAT, GJK, EPA, broadphase, solver, and world
+behavior, plus engine integration tests. A 1,000-case deterministic
+EPA-versus-SAT fuzz over random oriented boxes checks boolean agreement outside
+a \texttt{1e-3} grazing margin, depth within $0.02+5\%$, and normals in the
+same hemisphere. C\# has the same coverage via xUnit, including an independent
+xorshift fuzz implementation that is stable across .NET versions. A robustness
+suite with test IDs S/W/N/D/F/V/J/E/P/G/A/T/B/Q/C/K is mirrored in both
+languages and enforced by \texttt{tools/check\_test\_parity.py}. Cross-language
+equivalence tests push identical fixed scenes through the managed engine and
+the Rust core via FFI and compare within tolerance.
+
+\subsection{The brutal suite}
+
+The brutal suite contains 13 release-mode tests. Each test asserts survival
+(finite state, no escape) and prints a readings line. The suite covers deep
+overlap, determinism double runs, friction shoves, hostile operations, joint
+gauntlets, mass-ratio soaks, tower collapse, mesh stacking, mesh tumbling,
+needle impacts, parallel parity, restitution storms, and mid-chaos snapshots.
+All 13 pass in release.
+
+The selected readings are: deep overlap separates to final\_x = 7.960 with no
+NaN (pre-cap 42.217); the determinism double run matches with hash
+\texttt{0xe0f4f2748072d545}; the 10,000:1 mass-ratio soak runs 20,000 steps and
+rests at $y=0.994$; parallel and serial match with hash
+\texttt{0x7fa0fadeb1ea3f37}; the mid-chaos snapshot resume matches with hash
+\texttt{0x33ef9bb330a33282}; and 36 fully bouncy balls peak at 23.5 m/s with no
+escape. The complete readings are in \texttt{absolute\_stress\_tests.md}.
+
+\subsection{Later suites}
+
+The thermal suite has nine tests (conduction and convection against closed
+forms, radiative antisymmetry, sky/ground split, thermal shock, expansion,
+clamp boundedness), the nuclear suite seven (half-life law, energy split,
+fission scaling, runaway boundedness, capture chain, dose clamping), the fuzz
+suite six (more than 20,000 mutated snapshots), and the tier suite three. The
+orbital suite has seven scenarios and two integrators, for 14 readings:
+Burrau's three-body problem, the figure-8 choreography, a geostationary ring, a
+Hohmann transfer, a LEO constellation, a Molniya orbit, and a 1,000-body
+Plummer cluster. The Plummer initial conditions satisfy the virial theorem with
+$Q=1.016$; exact integration drifts by $3.9\times10^{-4}$ over 200 steps, while
+Barnes--Hut drifts by $7.1\times10^{-6}$ but is about 4.6 times slower at
+$N=1,000$. The SHM/SPH suite has 20 tests, described in Section~10.
+
+\subsection{Cross-language verification}
+
+The C\# tests mirror the Rust integration tests, and the test-ID parity checker
+enforces that the same scenario IDs exist in both languages. The parity tests
+assert behavior---the same contacts, solver decisions, and policy outcomes
+within tolerance---not bit equality. The known gaps are documented in
+\texttt{LIMITATIONS.md}, each pinned by a passing
+\texttt{known\_limitation\_} test. The rigid-body rotation integration is the
+exception that does claim bit-identical results across Rust and C\#, because
+both sides use the same deterministic trig. The thermal snapshot layout is
+byte-identical between the writers, so a file written by either engine loads in
+the other.
+
+\section{Performance}
+
+\subsection{Methodology}
+
+Timings are medians over five 300-step windows after settling. They are
+machine-sensitive; the README notes $\pm40\%$ timing noise and $\pm20\%$ drift
+between runs on a loaded box. The only comparison that survives is an
+interleaved A/B run on one machine. The benchmark reports pairs per step, contacts per step,
+and a solver sweep at one and eight iterations, because cost is per contact per
+iteration. The hashes are the stable gate; the timings are engineering context.
+
+\subsection{Broadphase results}
+
+The headline result is the 2D pile: 2.45 to 0.57 ms/step at one iteration
+($-77\%$), and 6.18 to 0.82 ms/step at eight iterations ($-87\%$). The settled
+census drops from 3.92 to 1.30 ms/step ($-67\%$). The 3D pile drops from 0.302
+to 0.153 ms/step at eight iterations ($-49\%$). The static scene drops from
+0.062 to 0.033 ms/step in the static-skip experiment, and the persistent grid
+cuts the rebuild from 0.0063 to 0.0029 ms.
+
+\subsection{Allocation census}
+
+The allocation census uses a counting allocator. An empty world reports 0.00
+allocations per step. A resting stack that has converged reports 0.00
+allocations and 0 bytes per step: the steady state performs no per-frame
+allocation because broadphase pair buffers, contact-cache entries, and EPA
+working sets are reused caller-owned scratch.
+
+The 1,500-body 2D pile used to allocate about 467 times per step. The
+broadphase grid, contact cache, and SPH neighbor grids now recycle per-cell and
+per-key buffers through internal pools; vacated entries return their
+\texttt{Vec} to a pool instead of the allocator. The current baseline reports
+0.0 allocations per step for the 2D and 3D piles, and the C\# 3D pile reports
+0.000 GC allocations per step. Pooling is memory-only and keeps
+\texttt{contact\_cache.len()} exact, so trajectories are bit-identical.
+Residual churn is trajectory-dependent, because pair order changes float
+summation order; builds are compared by trajectory hash first.
+
+\subsection{Cross-language timings and solver layout}
+
+In the AoS baseline matrix, the C\# 2D pile is within about $1.5\times$ of
+Rust despite class indirection (4.187 versus 2.778 ms/step at one iteration;
+4.469 versus 5.314 at eight). The C\# islands scene costs 0.0693 ms/step
+against 0.0473 for Rust, and the C\# 3D pile costs 1.230 against 0.723. These
+are run-specific numbers; the parity gate is behavior, not timing.
+
+The solver's inner loop reads six fields of each body for both ends of every
+constraint, on every iteration. In \texttt{RigidBody2} those fields span three
+cache lines, so the 1,500-body pile cost the solver a 264 KB working set. The
+solver now gathers them into one cache-line-aligned 32-byte record per body
+(48 KB for the same pile) and writes the velocities back when it is done. The
+body array keeps its layout; only the solver's view is packed. The effect was
+a $6\%$ to $10\%$ reduction in the solver phase and $2\%$ to $5.5\%$ in the
+whole 2D pile step, with every pinned hash bit-identical.
+
+A separate structure-of-arrays experiment did not beat the existing layout.
+Minimal SoA contact-solver spikes were built in both languages, proven
+bit-identical to AoS, and timed; all six cells sat within noise of $1.00\times$,
+and the largest deviation was $0.93\times$ in favor of AoS. At eight iterations
+Rust read exactly $1.00\times$. The verdict was to keep AoS: the working set
+lives in cache across iterations, so flat arrays buy nothing and the gather
+costs a few percent. The spikes were deleted after measurement.
+
+\subsection{Parallel stepping}
+
+Parallel stepping is not always a win. In the 21-body parity scene, serial cost
+0.0192 ms/step and parallel cost 0.0569 ms/step; thread overhead dominates. At
+larger body counts the parallel path becomes useful. The engine does not hide
+this trade. The parallel and serial paths are required to produce bit-identical
+results in the parity test, and the parallel solver is off by default.
+
+\subsection{Interpretation}
+
+The performance work is reported as scene-specific medians, not one speed
+number. The broadphase overhaul removed duplicate pair generation, skipped
+static-only cells, kept grid cells across steps, and pooled per-cell buffers;
+each change was measured separately and each left the pinned hashes
+bit-identical. Solver packing is a smaller cache-level win. The SoA experiment
+is a negative result, and the parallel result is a threshold effect.
+
+\section{Limitations}
+
+\begin{itemize}[leftmargin=1.4em,itemsep=0.15em]
+\item Mesh-vs-mesh stacking sinks. The GJK catch-all emits one support-midpoint
+  contact per pair; a mesh contact manifold is future work. Mesh-vs-analytic
+  contacts against floors and walls remain stable.
+\item Impact-driven tunneling exists when CCD is off. The shove and tower
+  collapse tests escape through a thin floor at impact speeds, not through the
+  Baumgarte bias. CCD arrests that class of escape, but the brutal readings
+  keep CCD off to pin the discrete baseline.
+\item Parallel stepping costs more than it saves at small scene sizes, and
+  timings are machine-sensitive; the trajectory hashes are the stable gate.
+\item The thermal, nuclear, fuzz, and tier suites are Rust-only. C\# coverage
+  is behavior-level and does not claim bit parity with Rust.
+\item Fluid and ambient particle placement still use the platform math library,
+  so their trajectories remain platform-dependent. The rigid-body core does
+  not.
+\item The engine is a simulation library. It does not ship a renderer, an
+  editor, or a production game loop.
+\item The operating range is roughly $\pm100$ units in \texttt{f32}, and the
+  EPA seed margin is absolute. EPA may skip a grazing contact when no strict
+  tetrahedron exists; the frame self-heals as the overlap deepens or separates.
+\end{itemize}
+
+\section{Reproducibility}
+
+PhiEng 0.5.0 is published as seven Rust crates and eight NuGet packages. The
+native package contains the compiled engine for Windows, Linux, and macOS. The
+release page carries the native archives.
+
+The workspace tests run with \texttt{cargo test --workspace --lib --tests};
+the release stress build with \texttt{cargo test --workspace --release}; the
+managed tests with \texttt{dotnet test PhiEng.slnx -c Release}; and the
+examples are \texttt{demo\_2d}, \texttt{fluid\_dam}, and \texttt{bench\_large}.
+The canonical scenes and pinned hashes are in
+\texttt{crates/engine/tests/determinism\_hash.rs}. The stress readings are in
+\texttt{absolute\_stress\_tests.md}. The release is tagged \texttt{v0.5.0};
+the crates are on crates.io and the packages on NuGet.
+
+\section{Related Work}
+
+Bullet \cite{bullet}, Box2D \cite{box2d}, Rapier \cite{rapier}, and PhysX
+\cite{physx} are mature engines with broader feature sets and rendering
+integrations. PhiEng is narrower: a deterministic simulation core with a
+cross-language mirror and a test suite that reports readings. The collision
+paths follow the standard SAT, GJK, and EPA literature \cite{ericsson,gjk,epa};
+the fluid layer follows the SPH tradition \cite{monaghan,muller}; the
+sequential-impulse solver follows Catto \cite{catto}; and the floating-point
+contract follows IEEE 754 \cite{ieee754}. The contribution is not a new
+collision algorithm but the combination of deterministic math, cross-language
+behavior parity, versioned snapshots, optional layers that are no-ops when
+disabled, and a stress suite treated as the contract.
+
+\section{Conclusion}
+
+PhiEng 0.5.0 is a deterministic 2D/3D physics engine with a Rust core, a C\#
+mirror, a C ABI, and optional SPH, electromagnetic, thermal, nuclear, and
+quantum layers. The engine is published, the canonical trajectories are
+pinned, and the stress suite reports readings rather than only pass/fail. The
+next steps are mesh contact-manifold refinement, a GPU broadphase, and C\#
+coverage for the remaining stress suites. The determinism contract stays the
+same: any change that moves a pinned trajectory hash fails the build.
+
+\aicontribution{The author designed the architecture, crate boundaries,
+determinism constraints, and test criteria. AI coding tools were used to
+implement the code. The author wrote and verified the stress and parity tests
+and the measurements reported here.}
+
+\reportcitation{PhiEng: Deterministic Cross-Language Physics with SPH, Electromagnetics, and Quantum Extensions}{2}{https://github.com/MuhammadOmarAnsari/phi_eng}
+
+\begin{thebibliography}{99}\footnotesize
+
+\bibitem{ericsson} C. Ericson, \emph{Real-Time Collision Detection}, Morgan Kaufmann, 2005.
+
+\bibitem{gjk} E. G. Gilbert, D. W. Johnson, and S. S. Keerthi, ``A fast procedure for computing the distance between complex objects in three-dimensional space,'' \emph{IEEE Journal on Robotics and Automation} 4 (1988), 193--203.
+
+\bibitem{epa} G. van den Bergen, ``Proximity queries and penetration depth computation on 3D game objects,'' \emph{Game Developers Conference}, 2001.
+
+\bibitem{monaghan} J. J. Monaghan, ``Smoothed particle hydrodynamics,'' \emph{Annual Review of Astronomy and Astrophysics} 30 (1992), 543--574.
+
+\bibitem{muller} M. M\"uller, D. Charypar, and M. Gross, ``Particle-based fluid simulation for interactive applications,'' \emph{ACM SIGGRAPH/Eurographics Symposium on Computer Animation}, 2003, 154--159.
+
+\bibitem{bullet} E. Coumans, \emph{Bullet Physics Library}. \url{https://bulletphysics.org/}.
+
+\bibitem{box2d} E. Catto, \emph{Box2D}. \url{https://box2d.org/}.
+
+\bibitem{rapier} Dimforge, \emph{Rapier}. \url{https://rapier.rs/}.
+
+\bibitem{physx} NVIDIA, \emph{PhysX}. \url{https://developer.nvidia.com/physx-sdk}.
+
+\bibitem{ieee754} IEEE, \emph{IEEE Standard for Floating-Point Arithmetic}, IEEE 754-2019.
+
+\bibitem{catto} E. Catto, ``Iterative dynamics with temporal coherence,'' \emph{Game Developers Conference}, 2005.
+
+\end{thebibliography}
+
+\end{document}

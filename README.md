@@ -5,6 +5,12 @@
 [![NuGet](https://img.shields.io/nuget/v/PhiEng.svg)](https://www.nuget.org/packages/PhiEng)
 [![CI](https://github.com/MuhammadOmarAnsari/phi_eng/actions/workflows/ci.yml/badge.svg)](https://github.com/MuhammadOmarAnsari/phi_eng/actions/workflows/ci.yml)
 
+## Technical report
+
+A 22-page technical report on the 0.5.0 release is in
+[`paper/main.pdf`](paper/main.pdf). The LaTeX source is in
+[`paper/`](paper/). It is a technical report, not a peer-reviewed paper.
+
 Deterministic 2D + 3D rigid-body physics with SPH fluids: a Rust core
 with a mirroring C# implementation and a C ABI for P/Invoke.
 Data-oriented, allocation-conscious, `f32` throughout, tick-based (no
