@@ -50,6 +50,12 @@ jobs:
           publish_crate phieng-broadphase
           publish_crate phieng-electromagnetics
           publish_crate phieng-quantum
+
+          # crates.io limits new-crate publishes in a short window. The first
+          # five are the leaves; pause before publishing the two dependents.
+          echo "Waiting 10 minutes for the crates.io new-crate rate limit"
+          sleep 600
+
           publish_crate phieng-dynamics
           publish_crate phieng
 
