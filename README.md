@@ -406,7 +406,7 @@ contact for that frame rather than a guessed depth.
 - **The native bridge can write (2D and 3D):** a game could read a
   body's state through the C ABI but not change it. The bridge now offers
   set_body_transform, get/set_body_angular_velocity,
-  pply_impulse, pply_force, wake_body and get_body_id_at,
+  apply_impulse, apply_force, wake_body and get_body_id_at,
   with the managed wrappers
   PhiNativeWorld(3).SetBodyTransform/SetBodyAngularVelocity/
   GetBodyAngularVelocity/ApplyImpulse/ApplyForce/WakeBody/GetBodyIdAt.
