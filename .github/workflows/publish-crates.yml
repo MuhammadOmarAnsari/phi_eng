@@ -35,7 +35,7 @@ jobs:
           publish_crate() {
             local crate="$1"
 
-            if curl -fsS "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null; then
+            if curl -fsS -A "phieng-release" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null; then
               echo "${crate} ${VERSION} is already published; skipping"
               return 0
             fi
