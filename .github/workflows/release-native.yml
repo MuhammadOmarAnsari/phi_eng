@@ -32,11 +32,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             output: libphieng.so
           - rid: osx-x64
-            os: macos-13
+            os: macos-latest
             target: x86_64-apple-darwin
             output: libphieng.dylib
           - rid: osx-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             output: libphieng.dylib
     runs-on: ${{ matrix.os }}
