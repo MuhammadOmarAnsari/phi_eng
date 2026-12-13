@@ -14,17 +14,13 @@
     <ProjectReference Include="..\PhiEng.Dynamics\PhiEng.Dynamics.csproj" />
   </ItemGroup>
 
-  <!-- Include native binaries from runtimes/{rid}/native/ for NuGet packaging -->
-  <ItemGroup>
-    <None Include="runtimes/**/*.dll;runtimes/**/*.so;runtimes/**/*.dylib"
-          Pack="true"
-          PackagePath="runtimes/%(RecursiveDir)%(Filename)%(Extension)" />
-  </ItemGroup>
-
-  <!-- Copy native binaries to output directory for local development -->
+  <!-- Copy native binaries to output for local development and pack them
+       under runtimes/{rid}/native for NuGet. -->
   <ItemGroup>
     <Content Include="runtimes\**\*.dll;runtimes\**\*.so;runtimes\**\*.dylib"
              CopyToOutputDirectory="PreserveNewest"
+             Pack="true"
+             PackagePath="runtimes\%(RecursiveDir)%(Filename)%(Extension)"
              Link="runtimes\%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
