@@ -1,5 +1,10 @@
 # PhiEng
 
+[![crates.io](https://img.shields.io/crates/v/phieng.svg)](https://crates.io/crates/phieng)
+[![docs.rs](https://docs.rs/phieng/badge.svg)](https://docs.rs/phieng)
+[![NuGet](https://img.shields.io/nuget/v/PhiEng.svg)](https://www.nuget.org/packages/PhiEng)
+[![CI](https://github.com/MuhammadOmarAnsari/phi_eng/actions/workflows/ci.yml/badge.svg)](https://github.com/MuhammadOmarAnsari/phi_eng/actions/workflows/ci.yml)
+
 Deterministic 2D + 3D rigid-body physics with SPH fluids: a Rust core
 with a mirroring C# implementation and a C ABI for P/Invoke.
 Data-oriented, allocation-conscious, `f32` throughout, tick-based (no
