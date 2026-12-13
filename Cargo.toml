@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/math",
@@ -12,11 +12,11 @@ members = [
 exclude = ["target"]
 
 [workspace.package]
-version = "0.5.0-dev"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.78"
 license = "MIT"
-authors = ["Omar"]
+authors = ["Omar Ansari"]
 repository = "https://github.com/MuhammadOmarAnsari/phi_eng"
 
 [workspace.dependencies]

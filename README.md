@@ -12,13 +12,15 @@ wall-clock inside the simulation).
 ```bash
 # Add to your Cargo.toml
 [dependencies]
-phieng = "0.4.0"
+phieng = "0.5.0"
 
 # Or use the full workspace for all crates
-phieng-math = "0.4.0"
-phieng-collision = "0.4.0"
-phieng-broadphase = "0.4.0"
-phieng-dynamics = "0.4.0"
+phieng-math = "0.5.0"
+phieng-collision = "0.5.0"
+phieng-broadphase = "0.5.0"
+phieng-electromagnetics = "0.5.0"
+phieng-quantum = "0.5.0"
+phieng-dynamics = "0.5.0"
 ```
 
 ```rust
@@ -101,8 +103,8 @@ counts, tolerances, and policy decisions).
 
 | Surface | Version / requirement |
 |---|---|
-| Rust crates (`phieng-*`) | 0.4.0, MSRV 1.78, edition 2021 |
-| NuGet packages (`PhiEng.*`) | 0.4.0, .NET 10 |
+| Rust crates (`phieng-*`) | 0.5.0, MSRV 1.78, edition 2021 |
+| NuGet packages (`PhiEng.*`) | 0.5.0, .NET 10 |
 | Snapshot schema | v17 (loaders accept v3–v17; older unknown versions are rejected, never misparsed) |
 | C ABI | `phieng_world_*` / `phieng_world3_*` symbols, `phieng.dll` / `libphieng.so(.dylib)` |
 | Determinism | bit-exact within one backend; behavior parity (not bit parity) across Rust↔C# |
